@@ -83,14 +83,19 @@ __global__ void __launch_bounds__(
   static_assert(MT == ModelType::DSV4 || MT == ModelType::DOTS3_SWA || is_dsv41(MT),
                 "decode-dsv4 serves the UE8M0-scaled model types (DSV4, DOTS3_SWA, DSV4_1, "
                 "DSV4_1_INLINE)");
-  constexpr int D_NOPE = KV::D_NOPE;                                // 448
-  constexpr int D_ROPE_C = KV::D_ROPE;                              // 64
-  constexpr int D_QK = KV::D_QK;                                    // 512
-  constexpr int D_V_C = KV::D_V;                                    // 512
-  constexpr int QUANT_TILE = KV::QUANT_TILE;                        // 64
-  constexpr int NUM_SCALES = KV::NUM_SCALES;                        // 7
-  constexpr int Q_NOPE_STRIDE = KV::Q_NOPE_STRIDE;                  // 464
-  constexpr int KV_SMEM_STRIDE = KV::KV_SMEM_STRIDE;                // 464
+  constexpr int D_NOPE = KV::D_NOPE;                // 448
+  constexpr int D_ROPE_C = KV::D_ROPE;              // 64
+  constexpr int D_QK = KV::D_QK;                    // 512
+  constexpr int D_V_C = KV::D_V;                    // 512
+  constexpr int QUANT_TILE = KV::QUANT_TILE;        // 64
+  constexpr int NUM_SCALES = KV::NUM_SCALES;        // 7
+  constexpr int Q_NOPE_STRIDE = KV::Q_NOPE_STRIDE;  // 464
+  constexpr bool PACKED_ROPE = MT == ModelType::DSV4 && !Mega;
+  using Layout = Fp8DecodeSharedLayout<MT, GatherSchedule::RAW_PIPELINE, PACKED_ROPE>;
+  static_assert(Layout::TOTAL_BYTES ==
+                Fp8DecodeSharedLayout<MT, GatherSchedule::RAW_PIPELINE>::TOTAL_BYTES);
+  constexpr int KV_SMEM_STRIDE = Layout::KV_DATA_STRIDE;
+  constexpr int KV_ROPE_STRIDE = Layout::KV_ROPE_STRIDE;
   constexpr int SCALE_BYTES_PER_TOKEN = KV::SCALE_BYTES_PER_TOKEN;  // 8
   constexpr int IO_STRIDE = D_NOPE + D_ROPE_C * 2;
   using CacheLayout = std::conditional_t<MT == ModelType::DSV4_1, Dsv41Fp8Layout,
@@ -205,9 +210,9 @@ __global__ void __launch_bounds__(
   //   sm_q_rope    HPB * D_ROPE * 2B            =  2 KB
   //   sm_q_fp8     HPB * Q_NOPE_STRIDE          = 7.25 KB
   //   sm_q_sc      HPB * NUM_SCALES * 4B        = 0.44 KB
-  //   sm_kv_fp8    2 * Cfg::BI * KV_SMEM_STRIDE   = 58 KB
+  //   sm_kv_fp8    2 * Cfg::BI * KV_SMEM_STRIDE   = 74 KB packed, 58 KB split
   //   sm_kv_sc     2 * Cfg::BI * 8                = 1 KB
-  //   sm_kv_rope   2 * Cfg::BI * D_ROPE * 2B      = 16 KB
+  //   sm_kv_rope   2 * Cfg::BI * D_ROPE * 2B      =  0 KB packed, 16 KB split
   //   sm_reduce    2 * Cfg::N_WARPS * HPB * 4     = 1 KB  (8 warps)
   //   sm_w_head_sc N_V_CHUNKS * HPB * 4         = 448 B
   //   sm_w_fp8 ×2×XV_FOLD  W_FP8_SLOTS * HPB * (Cfg::BI + 16)
@@ -217,7 +222,6 @@ __global__ void __launch_bounds__(
   // Plus static sm_p_full HPB * Cfg::BI * 2B (bf16) = 2 KB.
   // Grand total ~ 90 KB (under 100 KB SM120 carveout, 1 block/SM).
   extern __shared__ __align__(16) char smem_raw[];
-  using Layout = Fp8DecodeSharedLayout<MT, GatherSchedule::RAW_PIPELINE>;
   auto sm = Layout::init(smem_raw);
   constexpr size_t RAW_OFFSET = Layout::OFF_W_FP8 + Layout::W_FP8_SLOTS * Layout::SMEM_W_FP8_BUF;
 
@@ -355,8 +359,8 @@ __global__ void __launch_bounds__(
       pipeline::BulkReady::expect(sm.mbar_full(buf), DSV4_BULK_TX_BYTES);
     }
 
-    // Issue cp.async.bulk for the FP8 data row (D_NOPE B/entry), plus the BF16
-    // rope segment when the model has one (DSV4: 128 B/entry; DSV4_1: none).
+    // DSV4 stores 448 B of NoPE and 128 B of RoPE contiguously. A single
+    // bulk copy into a packed row preserves the expected transaction bytes.
     // Bulk completion decrements mbar tx; phase flips when arrival count
     // (1, by leader above) AND tx=0 both met.
 #pragma unroll
@@ -378,13 +382,17 @@ __global__ void __launch_bounds__(
       }
       data_base = valid ? data_base : sparse_mla_zero_row;
       static_assert(DSV4_BULK_NOPE_BYTES + DSV4_BULK_ROPE_BYTES <= SPARSE_MLA_ZERO_ROW_BYTES);
-      cp_async_bulk_g2s(kv_fp8_dst + (size_t)entry_idx * KV_SMEM_STRIDE, data_base,
-                        DSV4_BULK_NOPE_BYTES, sm.mbar_full(buf));
-      // DSV4_1 has no BF16 rope segment (rope lanes live in the FP8 row), so
-      // there is no second bulk to issue.
-      if constexpr (D_ROPE_C > 0) {
-        cp_async_bulk_g2s(kv_rope_dst + (size_t)entry_idx * D_ROPE_C, data_base + D_NOPE,
-                          DSV4_BULK_ROPE_BYTES, sm.mbar_full(buf));
+      auto* dst = kv_fp8_dst + (size_t)entry_idx * KV_SMEM_STRIDE;
+      if constexpr (PACKED_ROPE) {
+        cp_async_bulk_g2s(dst, data_base, DSV4_BULK_NOPE_BYTES + DSV4_BULK_ROPE_BYTES,
+                          sm.mbar_full(buf));
+      } else {
+        cp_async_bulk_g2s(dst, data_base, DSV4_BULK_NOPE_BYTES, sm.mbar_full(buf));
+        // DSV4_1 stores its rope lanes in the FP8 row.
+        if constexpr (D_ROPE_C > 0) {
+          cp_async_bulk_g2s(kv_rope_dst + (size_t)entry_idx * KV_ROPE_STRIDE, data_base + D_NOPE,
+                            DSV4_BULK_ROPE_BYTES, sm.mbar_full(buf));
+        }
       }
     }
   };
@@ -465,9 +473,10 @@ __global__ void __launch_bounds__(
     // ── Stage 2 QK ────────────────────────────────────────────
     float qk[Cfg::QK_N_TILES][4] = {0};
     static_assert(Cfg::QK_N_TILES == 1);
-    qk_fp8_nope_16x8<KV>(qk[0], sm.q_fp8(), sm.q_sc(),
-                         sm_kv_fp8 + (size_t)warp_id * Cfg::ENTRIES_PER_WARP * KV_SMEM_STRIDE,
-                         sm_kv_sc + warp_id * Cfg::ENTRIES_PER_WARP * SCALE_STRIDE, lane);
+    qk_fp8_nope_16x8<KV, KV_SMEM_STRIDE>(
+        qk[0], sm.q_fp8(), sm.q_sc(),
+        sm_kv_fp8 + (size_t)warp_id * Cfg::ENTRIES_PER_WARP * KV_SMEM_STRIDE,
+        sm_kv_sc + warp_id * Cfg::ENTRIES_PER_WARP * SCALE_STRIDE, lane);
     {
       // K-rope B operand: scalar per-lane reads. mma.m16n8k16 needs each lane's
       // b0/b1 to hold consecutive K-rows of one N-entry, which ldmatrix.x2.trans
@@ -482,7 +491,7 @@ __global__ void __launch_bounds__(
           const int cand_row_base = warp_first_cand + nt * 8;
           // Per-lane scalar load: each lane reads from its OWN N-col entry.
           const int entry = cand_row_base + gid;
-          const bf16* kv_rope_row = sm_kv_rope + (size_t)entry * D_ROPE_C + ks * 16;
+          const bf16* kv_rope_row = sm_kv_rope + (size_t)entry * KV_ROPE_STRIDE + ks * 16;
           uint32_t b0 = *reinterpret_cast<const uint32_t*>(kv_rope_row + tid * 2);
           uint32_t b1 = *reinterpret_cast<const uint32_t*>(kv_rope_row + tid * 2 + 8);
           MmaBf16Result r =
@@ -750,13 +759,13 @@ __global__ void __launch_bounds__(
           const int ent9 = ent0 + 9;
           const int col = n_col + gid;
           uint16_t v0 =
-              *reinterpret_cast<const uint16_t*>(sm_kv_rope + (size_t)ent0 * D_ROPE_C + col);
+              *reinterpret_cast<const uint16_t*>(sm_kv_rope + (size_t)ent0 * KV_ROPE_STRIDE + col);
           uint16_t v1 =
-              *reinterpret_cast<const uint16_t*>(sm_kv_rope + (size_t)ent1 * D_ROPE_C + col);
+              *reinterpret_cast<const uint16_t*>(sm_kv_rope + (size_t)ent1 * KV_ROPE_STRIDE + col);
           uint16_t v8 =
-              *reinterpret_cast<const uint16_t*>(sm_kv_rope + (size_t)ent8 * D_ROPE_C + col);
+              *reinterpret_cast<const uint16_t*>(sm_kv_rope + (size_t)ent8 * KV_ROPE_STRIDE + col);
           uint16_t v9 =
-              *reinterpret_cast<const uint16_t*>(sm_kv_rope + (size_t)ent9 * D_ROPE_C + col);
+              *reinterpret_cast<const uint16_t*>(sm_kv_rope + (size_t)ent9 * KV_ROPE_STRIDE + col);
           uint32_t b0 = (uint32_t)v0 | ((uint32_t)v1 << 16);
           uint32_t b1 = (uint32_t)v8 | ((uint32_t)v9 << 16);
           MmaBf16Result r = mma_bf16_m16n8k16(a0, a1, a2, a3, b0, b1, acc_rope[nt][0],

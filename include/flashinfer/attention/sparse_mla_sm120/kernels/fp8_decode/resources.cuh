@@ -95,13 +95,13 @@ struct DecodeTileCfg {
   }
 };
 
-template <ModelType MT, bool MIXED_PIPELINE = false>
+template <ModelType MT, bool MIXED_PIPELINE = false, bool PACKED_ROPE = false>
 struct Fp8DecodeSharedLayout {
   using KV = KVCacheTraits<MT>;
   using Cfg = DecodeTileCfg<MT, MIXED_PIPELINE>;
   // This layout serves the UE8M0-scaled models. The footer-scale ones (DSV4,
-  // DOTS3_SWA, DSV4_1) keep a KV smem region holding nope only and gather
-  // their scales into a separate kv_sc buffer; DSV4_1_INLINE bulk-copies each
+  // DOTS3_SWA, DSV4_1) gather scales into a separate kv_sc buffer. Packed
+  // DSV4 rows also hold BF16 RoPE after NoPE. DSV4_1_INLINE bulk-copies each
   // record's scales into the pad after its nope row instead, so its kv_sc
   // buffer is empty and kv_scales() points into the KV row. The FP32-scaled
   // inline models (DSV3_2 / GLM_NSA / GLM53_NOPE) use
@@ -115,13 +115,19 @@ struct Fp8DecodeSharedLayout {
   static constexpr size_t SMEM_Q_ROPE = HPB * KV::D_ROPE * sizeof(bf16);
   static constexpr size_t SMEM_Q_FP8 = HPB * KV::Q_NOPE_STRIDE;
   static constexpr size_t SMEM_Q_SC = HPB * KV::NUM_SCALES * sizeof(float);
-  static constexpr size_t SMEM_KV_FP8_BUF = Cfg::BI * KV::KV_SMEM_STRIDE;
+  static_assert(!PACKED_ROPE || MT == ModelType::DSV4);
+  // Keep the same FP8 bank rotation as the split layout by adding exactly
+  // 128 bytes per row. RoPE occupies the tail of the same bulk copy.
+  static constexpr int KV_DATA_STRIDE =
+      KV::KV_SMEM_STRIDE + (PACKED_ROPE ? KV::D_ROPE * sizeof(bf16) : 0);
+  static constexpr int KV_ROPE_STRIDE = PACKED_ROPE ? KV_DATA_STRIDE / sizeof(bf16) : KV::D_ROPE;
+  static constexpr size_t SMEM_KV_FP8_BUF = Cfg::BI * KV_DATA_STRIDE;
   static constexpr size_t SMEM_KV_SC_BUF =
       KV::SCALE_IN_KV_SMEM ? 0 : Cfg::BI * KV::SCALE_BYTES_PER_TOKEN;
   // Byte distance between consecutive candidates' scale rows in kv_scales().
   static constexpr int SCALE_STRIDE =
       KV::SCALE_IN_KV_SMEM ? KV::KV_SMEM_STRIDE : KV::SCALE_BYTES_PER_TOKEN;
-  static constexpr size_t SMEM_KV_ROPE_BUF = Cfg::BI * KV::D_ROPE * sizeof(bf16);
+  static constexpr size_t SMEM_KV_ROPE_BUF = PACKED_ROPE ? 0 : Cfg::BI * KV::D_ROPE * sizeof(bf16);
   static constexpr size_t SMEM_MBAR_PAIR = 2 * sizeof(uint64_t);
   static constexpr size_t SMEM_REDUCE = 2 * Cfg::N_WARPS * HPB * sizeof(float);
   static constexpr size_t SMEM_W_HEAD_SC = N_V_CHUNKS * HPB * sizeof(float);
@@ -174,7 +180,11 @@ struct Fp8DecodeSharedLayout {
     }
   }
   __device__ __forceinline__ bf16* kv_rope(int i) const {
-    return reinterpret_cast<bf16*>(base + OFF_KV_ROPE + i * SMEM_KV_ROPE_BUF);
+    if constexpr (PACKED_ROPE) {
+      return reinterpret_cast<bf16*>(kv_fp8(i) + KV::D_NOPE);
+    } else {
+      return reinterpret_cast<bf16*>(base + OFF_KV_ROPE + i * SMEM_KV_ROPE_BUF);
+    }
   }
   __device__ __forceinline__ uint64_t* mbar_full(int i) const {
     return reinterpret_cast<uint64_t*>(base + OFF_MBAR_FULL) + i;
